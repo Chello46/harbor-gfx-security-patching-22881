@@ -1,0 +1,28 @@
+{
+  "name": "scene_macro_lit",
+  "width": 96,
+  "height": 96,
+  "mesh": "lit_orb.obj",
+  "material": "orb.mtl",
+  "material_name": "orb_mat",
+  "shader": "shader.txt",
+  "defines": {
+    "ENABLE_SOFT_LIGHT": "1"
+  },
+  "camera_pos": [
+    0.0,
+    0.0,
+    3.0
+  ],
+  "camera_target": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "fov_deg": 45.0,
+  "background": [
+    8,
+    12,
+    20
+  ]
+}

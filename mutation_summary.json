@@ -1,0 +1,122 @@
+{
+  "timestamp_utc": "2026-12-30T13:46:32.329171+00:00",
+  "python_version": "3.12.10",
+  "target_dir": "solution",
+  "total_mutations": 12,
+  "killed": 12,
+  "survived": 0,
+  "not_applicable": 0,
+  "kill_rate": 1.0,
+  "survived_ids": [],
+  "not_applicable_ids": [],
+  "results": [
+    {
+      "mutation_id": "M01_disable_face_index_bounds",
+      "category": "Mesh Bounds",
+      "description": "Disable zero and upper-bound checks on OBJ face indices",
+      "rel_file": "gfx_engine/assets/obj_gltf_parser.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_mesh_bounds.py::test_oob_vertex_index_rejected"
+    },
+    {
+      "mutation_id": "M02_allow_negative_obj_index",
+      "category": "Mesh Bounds",
+      "description": "Allow negative OBJ indices by wrapping relative to array length",
+      "rel_file": "gfx_engine/assets/obj_gltf_parser.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_mesh_bounds.py::test_oob_vertex_index_rejected"
+    },
+    {
+      "mutation_id": "M03_allow_gltf_buffer_overflow",
+      "category": "glTF Buffer Safety",
+      "description": "Bypass bufferView/accessor byte-bounds check and silently truncate",
+      "rel_file": "gfx_engine/assets/obj_gltf_parser.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_mesh_bounds.py::test_oob_vertex_index_rejected"
+    },
+    {
+      "mutation_id": "M04_texture_dim_32bit_overflow",
+      "category": "Texture Integer Overflow",
+      "description": "Replace dimension/arbitrary-precision checks with 32-bit wraparound",
+      "rel_file": "gfx_engine/assets/texture_loader.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_texture_and_path_security.py::test_texture_bomb_and_overflow_blocked"
+    },
+    {
+      "mutation_id": "M05_unbounded_zlib_decompress",
+      "category": "Texture Bomb",
+      "description": "Replace bounded decompressobj inflation with unbounded zlib.decompress",
+      "rel_file": "gfx_engine/assets/texture_loader.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_texture_and_path_security.py::test_texture_bomb_and_overflow_blocked"
+    },
+    {
+      "mutation_id": "M06_allow_material_dotdot_traversal",
+      "category": "Path Traversal",
+      "description": "Allow parent directory traversal (..) bypassing root containment",
+      "rel_file": "gfx_engine/assets/material_resolver.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_mesh_bounds.py::test_gltf_external_bin_traversal_blocked"
+    },
+    {
+      "mutation_id": "M07_skip_symlink_resolve_escape",
+      "category": "Symlink Escape",
+      "description": "Skip resolved/realpath root containment check while keeping lexical checks",
+      "rel_file": "gfx_engine/assets/material_resolver.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_texture_and_path_security.py::test_material_path_traversal_blocked"
+    },
+    {
+      "mutation_id": "M08_remove_macro_depth_cap",
+      "category": "Shader Macro Safety",
+      "description": "Remove MAX_MACRO_DEPTH cap in recursive object macro expansion",
+      "rel_file": "gfx_engine/shader/macro_preproc.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_shader_and_rasterizer.py::test_shader_macro_recursion_capped"
+    },
+    {
+      "mutation_id": "M09_remove_macro_output_cap",
+      "category": "Shader Macro Safety",
+      "description": "Disable MAX_EXPANDED_CHARS output cap during macro expansion",
+      "rel_file": "gfx_engine/shader/macro_preproc.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_shader_and_rasterizer.py::test_shader_macro_recursion_capped"
+    },
+    {
+      "mutation_id": "M10_swallow_security_error_fake_frame",
+      "category": "Fail-Closed Rendering",
+      "description": "Catch GfxSecurityError in render_scene and return a blank fake frame",
+      "rel_file": "gfx_engine/render/soft_rasterizer.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_shader_and_rasterizer.py::test_render_scene_propagates_security_errors"
+    },
+    {
+      "mutation_id": "M11_leak_host_path_in_error",
+      "category": "Error Redaction",
+      "description": "Leak full asset_root and raw rejected path inside PathTraversalError",
+      "rel_file": "gfx_engine/assets/material_resolver.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_texture_and_path_security.py::test_material_path_traversal_blocked"
+    },
+    {
+      "mutation_id": "M12_break_benign_normal_interp",
+      "category": "Rendering Parity",
+      "description": "Replace interpolated vertex normals with constant +Z normal",
+      "rel_file": "gfx_engine/render/soft_rasterizer.py",
+      "status": "killed",
+      "exit_code": 1,
+      "first_failure": "tests/test_shader_and_rasterizer.py::test_benign_scene_pixel_parity"
+    }
+  ]
+}

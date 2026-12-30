@@ -1,0 +1,9 @@
+{
+  "name": "sphere_stripe",
+  "diffuse": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "texture": "stripe_comp.gfxtex"
+}

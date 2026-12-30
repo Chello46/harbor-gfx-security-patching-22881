@@ -1,0 +1,25 @@
+{
+  "name": "scene_gltf_compressed",
+  "width": 96,
+  "height": 96,
+  "mesh": "sphere.gltf",
+  "material": "sphere_mat.json",
+  "material_name": "sphere_stripe",
+  "shader": "shader.txt",
+  "camera_pos": [
+    0.0,
+    0.0,
+    3.0
+  ],
+  "camera_target": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "fov_deg": 45.0,
+  "background": [
+    10,
+    14,
+    22
+  ]
+}

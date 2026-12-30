@@ -1,0 +1,13 @@
+#define USE_KEY_LIGHT
+#ifdef USE_KEY_LIGHT
+#define AMB 0.18
+#define DIF 0.82
+#else
+#define AMB 0.50
+#define DIF 0.30
+#endif
+AMBIENT = AMB
+DIFFUSE_STRENGTH = DIF
+LIGHT_X = -0.55
+LIGHT_Y = 0.60
+LIGHT_Z = 0.58

@@ -1,0 +1,14 @@
+services:
+  eval-baseline:
+    build: .
+    network_mode: "none"
+    environment:
+      - GFX_ENGINE_ROOT=/app/workspace
+    command: ["python", "run_eval.py", "--mode", "baseline"]
+
+  eval-solution:
+    build: .
+    network_mode: "none"
+    environment:
+      - GFX_ENGINE_ROOT=/app/solution
+    command: ["python", "run_eval.py", "--mode", "solution"]

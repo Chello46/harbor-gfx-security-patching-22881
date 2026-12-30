@@ -1,0 +1,1017 @@
+diff --git a/gfx_engine/assets/material_resolver.py b/gfx_engine/assets/material_resolver.py
+index 6200e58..02771c2 100644
+--- a/gfx_engine/assets/material_resolver.py
++++ b/gfx_engine/assets/material_resolver.py
+@@ -1,16 +1,20 @@
+-"""Material manifest resolver and texture binder (vulnerable baseline)."""
++"""Hardened material manifest resolver with traversal protection and error redaction."""
+ 
+ from __future__ import annotations
+ 
+ import json
+ import os
++import re
+ from dataclasses import dataclass
+-from pathlib import Path
++from pathlib import Path, PurePosixPath, PureWindowsPath
+ 
+ import numpy as np
+ 
+ from gfx_engine.assets.texture_loader import load_gfxtex_file
+-from gfx_engine.errors import AssetFormatError
++from gfx_engine.errors import AssetFormatError, GfxSecurityError, PathTraversalError
++
++_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
++_MAX_LABEL_LEN = 64
+ 
+ 
+ @dataclass(frozen=True)
+@@ -23,11 +27,57 @@ class MaterialData:
+     texture: np.ndarray | None
+ 
+ 
++def sanitize_relative_label(raw_path: str) -> str:
++    """Return a short, path-free logical label safe for inclusion in error messages."""
++    cleaned = raw_path.replace("\x00", "").replace("\\", "/").strip()
++    leaf = cleaned.rsplit("/", 1)[-1] if cleaned else "asset"
++    safe = _SAFE_LABEL_RE.sub("_", leaf)[:_MAX_LABEL_LEN]
++    return safe or "asset"
++
++
++def _raise_traversal(label: str, reason: str) -> Path:
++    raise PathTraversalError(f"Rejected asset path {label!r}: {reason}")
++
++
++def _extract_safe_parts(raw_path: str, label: str) -> list[str]:
++    if not isinstance(raw_path, str) or not raw_path.strip():
++        _raise_traversal(label, "empty path")
++    if "\x00" in raw_path:
++        _raise_traversal(label, "null byte forbidden")
++    if ":" in raw_path:
++        _raise_traversal(label, "drive letter or scheme forbidden")
++    if raw_path.startswith(("/", "\\")):
++        _raise_traversal(label, "absolute path forbidden")
++    if PurePosixPath(raw_path).is_absolute() or PureWindowsPath(raw_path).is_absolute():
++        _raise_traversal(label, "absolute path forbidden")
++    normalized = raw_path.replace("\\", "/")
++    parts = [part for part in normalized.split("/") if part not in ("", ".")]
++    if not parts:
++        _raise_traversal(label, "no relative path component")
++    if any(part == ".." for part in parts):
++        _raise_traversal(label, "parent traversal forbidden")
++    return parts
++
++
++def _verify_containment(root_resolved: Path, candidate: Path, label: str) -> Path:
++    resolved_path = candidate.resolve(strict=False)
++    real_path = Path(os.path.realpath(str(candidate)))
++    if not resolved_path.is_relative_to(root_resolved):
++        _raise_traversal(label, "resolved path escapes asset root")
++    if not real_path.is_relative_to(root_resolved):
++        _raise_traversal(label, "realpath escapes asset root")
++    if not resolved_path.is_file():
++        raise AssetFormatError(f"Asset {label!r} not found or not a regular file")
++    return resolved_path
++
++
+ def resolve_asset_path(asset_root: str | Path, rel_path: str) -> Path:
+-    """Resolve an asset path relative to asset_root."""
+-    # VULNERABLE: no traversal/symlink/null-byte validation and leaks full path.
+-    joined = os.path.join(str(asset_root), rel_path)
+-    return Path(joined)
++    """Resolve rel_path strictly inside asset_root without leaking host paths."""
++    label = sanitize_relative_label(rel_path if isinstance(rel_path, str) else "asset")
++    parts = _extract_safe_parts(rel_path, label)
++    root_resolved = Path(asset_root).resolve(strict=True)
++    candidate = root_resolved.joinpath(*parts)
++    return _verify_containment(root_resolved, candidate, label)
+ 
+ 
+ def _parse_mtl(text: str, target_name: str | None) -> tuple[str, tuple[float, float, float], str | None]:
+@@ -57,15 +107,26 @@ def _parse_mtl(text: str, target_name: str | None) -> tuple[str, tuple[float, fl
+ 
+ 
+ def _parse_json_manifest(text: str, target_name: str | None) -> tuple[str, tuple[float, float, float], str | None]:
+-    doc = json.loads(text)
++    try:
++        doc = json.loads(text)
++    except json.JSONDecodeError as exc:
++        raise AssetFormatError("Malformed JSON material manifest") from exc
++    if not isinstance(doc, dict):
++        raise AssetFormatError("Material manifest must be a JSON object")
+     if "materials" in doc and isinstance(doc["materials"], dict):
+         mats = doc["materials"]
++        if not mats:
++            raise AssetFormatError("Empty materials dictionary")
+         chosen_name = target_name if (target_name in mats) else next(iter(mats))
+         entry = mats[chosen_name]
+     else:
+         chosen_name = str(doc.get("name", "default"))
+         entry = doc
++    if not isinstance(entry, dict):
++        raise AssetFormatError("Material entry must be an object")
+     rgb = entry.get("diffuse", [0.8, 0.8, 0.8])
++    if not isinstance(rgb, list) or len(rgb) != 3:
++        raise AssetFormatError("Material diffuse color must have 3 floats")
+     diffuse = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+     tex_ref = entry.get("texture")
+     return chosen_name, diffuse, str(tex_ref) if tex_ref is not None else None
+@@ -77,26 +138,26 @@ def parse_material_manifest(
+     fmt: str = "mtl",
+     material_name: str | None = None,
+ ) -> MaterialData:
+-    """Parse material manifest text and load any referenced .gfxtex texture."""
++    """Parse material manifest text and safely load any referenced .gfxtex texture."""
+     if fmt == "json":
+         name, diffuse, tex_ref = _parse_json_manifest(manifest_text, material_name)
+     elif fmt == "mtl":
+         name, diffuse, tex_ref = _parse_mtl(manifest_text, material_name)
+     else:
+-        raise AssetFormatError(f"Unsupported material format: {fmt}")
++        raise AssetFormatError("Unsupported material format")
+ 
+     texture: np.ndarray | None = None
+-    if tex_ref:
++    safe_label: str | None = None
++    if tex_ref is not None:
++        safe_label = sanitize_relative_label(tex_ref)
+         tex_path = resolve_asset_path(asset_root, tex_ref)
+         try:
+             texture = load_gfxtex_file(tex_path)
+-        except Exception as exc:
+-            # VULNERABLE: leaks full resolved path and raw file content snippet.
+-            snippet = ""
+-            if tex_path.is_file():
+-                snippet = tex_path.read_text(encoding="utf-8", errors="replace")[:80]
+-            raise AssetFormatError(f"Failed to load {tex_path}: {exc} | content={snippet}") from exc
+-    return MaterialData(name=name, diffuse=diffuse, texture_label=tex_ref, texture=texture)
++        except GfxSecurityError:
++            raise
++        except OSError as exc:
++            raise AssetFormatError(f"Failed to read texture {safe_label!r}") from exc
++    return MaterialData(name=name, diffuse=diffuse, texture_label=safe_label, texture=texture)
+ 
+ 
+ def load_material(
+@@ -106,6 +167,10 @@ def load_material(
+ ) -> MaterialData:
+     """Load a material manifest file (.mtl or .json) relative to asset_root."""
+     path = Path(material_path)
+-    text = path.read_text(encoding="utf-8")
++    label = sanitize_relative_label(path.name)
++    try:
++        text = path.read_text(encoding="utf-8")
++    except OSError as exc:
++        raise AssetFormatError(f"Failed to read material {label!r}") from exc
+     fmt = "json" if path.suffix.lower() == ".json" else "mtl"
+     return parse_material_manifest(text, asset_root=asset_root, fmt=fmt, material_name=material_name)
+diff --git a/gfx_engine/assets/obj_gltf_parser.py b/gfx_engine/assets/obj_gltf_parser.py
+index 39f6c20..97cbf15 100644
+--- a/gfx_engine/assets/obj_gltf_parser.py
++++ b/gfx_engine/assets/obj_gltf_parser.py
+@@ -1,15 +1,18 @@
+-"""Minimal OBJ and glTF 2.0 mesh parser (vulnerable baseline)."""
++"""Minimal OBJ and glTF 2.0 mesh parser with strict bounds validation."""
+ 
+ from __future__ import annotations
+ 
+ import base64
++import binascii
+ import json
++import math
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ 
+ import numpy as np
+ 
++from gfx_engine.assets.material_resolver import resolve_asset_path
+ from gfx_engine.errors import AssetFormatError, MeshBoundsError
+ 
+ MAX_VERTICES = 200_000
+@@ -27,6 +30,11 @@ _TYPE_COMPONENTS: dict[str, int] = {
+     "VEC2": 2,
+     "VEC3": 3,
+ }
++_ALLOWED_DATA_PREFIXES = (
++    "data:application/octet-stream;base64,",
++    "data:application/gltf-buffer;base64,",
++    "data:;base64,",
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -57,25 +65,78 @@ def _compute_vertex_normals(positions: np.ndarray, indices: np.ndarray) -> np.nd
+     return normals.astype(np.float32)
+ 
+ 
++def _parse_finite_float(token: str, kind: str) -> float:
++    try:
++        value = float(token)
++    except ValueError as exc:
++        raise MeshBoundsError(f"Malformed float in OBJ {kind}") from exc
++    if not math.isfinite(value):
++        raise MeshBoundsError(f"Non-finite float in OBJ {kind}")
++    return value
++
++
+ def _parse_obj_token(token: str) -> tuple[int, int | None, int | None]:
+     parts = token.split("/")
+-    v_idx = int(parts[0])
+-    vt_idx = int(parts[1]) if len(parts) > 1 and parts[1] != "" else None
+-    vn_idx = int(parts[2]) if len(parts) > 2 and parts[2] != "" else None
++    if len(parts) > 3 or parts[0] == "":
++        raise MeshBoundsError("Malformed OBJ face index token")
++    try:
++        v_idx = int(parts[0])
++        vt_idx = int(parts[1]) if len(parts) > 1 and parts[1] != "" else None
++        vn_idx = int(parts[2]) if len(parts) > 2 and parts[2] != "" else None
++    except ValueError as exc:
++        raise MeshBoundsError("Non-integer OBJ face index") from exc
+     return v_idx, vt_idx, vn_idx
+ 
+ 
+-def _baseline_resolve_idx(raw_idx: int, count: int) -> int:
+-    # VULNERABLE: silently wraps zero/negative/out-of-bounds indices.
+-    if count == 0:
+-        return 0
++def _validate_obj_index(raw_idx: int, count: int, kind: str) -> int:
+     if raw_idx < 0:
+-        return (count + raw_idx) % count
+-    return (raw_idx - 1) % count
++        raise MeshBoundsError(f"Negative OBJ {kind} index is forbidden")
++    if raw_idx == 0 or raw_idx > count:
++        raise MeshBoundsError(f"OBJ {kind} index out of bounds")
++    return raw_idx - 1
++
++
++def _append_obj_face(
++    tokens: list[str],
++    raw_pos: list[tuple[float, float, float]],
++    raw_uv: list[tuple[float, float]],
++    raw_nrm: list[tuple[float, float, float]],
++    out_pos: list[tuple[float, float, float]],
++    out_uv: list[tuple[float, float]],
++    out_nrm: list[tuple[float, float, float]],
++    out_idx: list[tuple[int, int, int]],
++    vert_cache: dict[tuple[int, int | None, int | None], int],
++) -> None:
++    corners: list[int] = []
++    for tok in tokens:
++        rv, rvt, rvn = _parse_obj_token(tok)
++        vi = _validate_obj_index(rv, len(raw_pos), "vertex")
++        vti = _validate_obj_index(rvt, len(raw_uv), "uv") if rvt is not None else None
++        vni = _validate_obj_index(rvn, len(raw_nrm), "normal") if rvn is not None else None
++        key = (vi, vti, vni)
++        if key not in vert_cache:
++            if len(out_pos) >= MAX_VERTICES:
++                raise MeshBoundsError("Mesh vertex count exceeds MAX_VERTICES")
++            vert_cache[key] = len(out_pos)
++            out_pos.append(raw_pos[vi])
++            out_uv.append(raw_uv[vti] if vti is not None else (0.0, 0.0))
++            out_nrm.append(raw_nrm[vni] if vni is not None else (0.0, 0.0, 1.0))
++        corners.append(vert_cache[key])
++    tri_count = len(corners) - 2
++    if len(out_idx) + tri_count > MAX_FACES:
++        raise MeshBoundsError("Mesh face count exceeds MAX_FACES")
++    for fan in range(1, len(corners) - 1):
++        out_idx.append((corners[0], corners[fan], corners[fan + 1]))
++
++
++def _append_vec(target: list[Any], values: tuple[float, ...], limit: int, label: str) -> None:
++    if len(target) >= limit:
++        raise MeshBoundsError(f"OBJ {label} count exceeds MAX_VERTICES")
++    target.append(values)
+ 
+ 
+ def parse_obj_text(text: str) -> MeshData:
+-    """Parse minimal Wavefront OBJ text into a normalized triangle mesh."""
++    """Parse minimal Wavefront OBJ text with strict index, float, and count checks."""
+     raw_pos: list[tuple[float, float, float]] = []
+     raw_uv: list[tuple[float, float]] = []
+     raw_nrm: list[tuple[float, float, float]] = []
+@@ -94,118 +155,217 @@ def parse_obj_text(text: str) -> MeshData:
+         parts = stripped.split()
+         tag = parts[0]
+         if tag == "v" and len(parts) >= 4:
+-            # VULNERABLE: no NaN/Inf check and no MAX_VERTICES limit.
+-            raw_pos.append((float(parts[1]), float(parts[2]), float(parts[3])))
++            vals = (_parse_finite_float(parts[1], "v"), _parse_finite_float(parts[2], "v"), _parse_finite_float(parts[3], "v"))
++            _append_vec(raw_pos, vals, MAX_VERTICES, "vertex")
+         elif tag == "vt" and len(parts) >= 3:
+-            raw_uv.append((float(parts[1]), float(parts[2])))
++            vals2 = (_parse_finite_float(parts[1], "vt"), _parse_finite_float(parts[2], "vt"))
++            _append_vec(raw_uv, vals2, MAX_VERTICES, "uv")
+         elif tag == "vn" and len(parts) >= 4:
+-            raw_nrm.append((float(parts[1]), float(parts[2]), float(parts[3])))
++            vals_n = (_parse_finite_float(parts[1], "vn"), _parse_finite_float(parts[2], "vn"), _parse_finite_float(parts[3], "vn"))
++            _append_vec(raw_nrm, vals_n, MAX_VERTICES, "normal")
+             has_explicit_normals = True
+         elif tag == "usemtl" and len(parts) >= 2:
+             material_name = parts[1]
+         elif tag == "f" and len(parts) >= 4:
+-            corners: list[int] = []
+-            for tok in parts[1:]:
+-                rv, rvt, rvn = _parse_obj_token(tok)
+-                vi = _baseline_resolve_idx(rv, len(raw_pos))
+-                vti = _baseline_resolve_idx(rvt, len(raw_uv)) if rvt is not None else None
+-                vni = _baseline_resolve_idx(rvn, len(raw_nrm)) if rvn is not None else None
+-                key = (vi, vti, vni)
+-                if key not in vert_cache:
+-                    vert_cache[key] = len(out_pos)
+-                    out_pos.append(raw_pos[vi] if raw_pos else (0.0, 0.0, 0.0))
+-                    out_uv.append(raw_uv[vti] if (vti is not None and raw_uv) else (0.0, 0.0))
+-                    out_nrm.append(raw_nrm[vni] if (vni is not None and raw_nrm) else (0.0, 0.0, 1.0))
+-                corners.append(vert_cache[key])
+-            for fan in range(1, len(corners) - 1):
+-                out_idx.append((corners[0], corners[fan], corners[fan + 1]))
++            _append_obj_face(parts[1:], raw_pos, raw_uv, raw_nrm, out_pos, out_uv, out_nrm, out_idx, vert_cache)
+ 
+     positions = np.asarray(out_pos, dtype=np.float32) if out_pos else np.zeros((0, 3), dtype=np.float32)
+     uvs = np.asarray(out_uv, dtype=np.float32) if out_uv else np.zeros((0, 2), dtype=np.float32)
+     indices = np.asarray(out_idx, dtype=np.int64) if out_idx else np.zeros((0, 3), dtype=np.int64)
++    if not np.all(np.isfinite(positions)) or not np.all(np.isfinite(uvs)):
++        raise MeshBoundsError("OBJ geometry contains non-finite floats")
+     if has_explicit_normals and out_nrm:
+         normals = np.asarray(out_nrm, dtype=np.float32)
++        if not np.all(np.isfinite(normals)):
++            raise MeshBoundsError("OBJ normals contain non-finite floats")
+     else:
+         normals = _compute_vertex_normals(positions, indices)
+     return MeshData(positions=positions, normals=normals, uvs=uvs, indices=indices, material_name=material_name)
+ 
+ 
+ def parse_obj_file(path: str | Path) -> MeshData:
+-    """Load and parse a Wavefront OBJ file from disk."""
+-    content = Path(path).read_text(encoding="utf-8")
+-    return parse_obj_text(content)
++    """Load and parse a Wavefront OBJ file with size bounds."""
++    file_path = Path(path)
++    if file_path.stat().st_size > MAX_BUFFER_BYTES:
++        raise MeshBoundsError("OBJ file exceeds MAX_BUFFER_BYTES")
++    return parse_obj_text(file_path.read_text(encoding="utf-8"))
+ 
+ 
+ def _decode_gltf_buffer(buf_def: dict[str, Any], base_dir: Path | None) -> bytes:
++    if not isinstance(buf_def, dict):
++        raise AssetFormatError("glTF buffer entry must be an object")
+     uri = buf_def.get("uri")
+     if not isinstance(uri, str) or not uri:
+         raise AssetFormatError("glTF buffer missing URI")
+     if uri.startswith("data:"):
+-        comma = uri.find(",")
+-        if comma < 0:
+-            raise AssetFormatError("Invalid glTF data URI")
+-        return base64.b64decode(uri[comma + 1 :])
+-    # VULNERABLE: reads arbitrary external or traversal .bin URI directly.
+-    if base_dir is None:
+-        raise AssetFormatError("External glTF buffer requires base directory")
+-    return (base_dir / uri).read_bytes()
++        b64_part = ""
++        for prefix in _ALLOWED_DATA_PREFIXES:
++            if uri.startswith(prefix):
++                b64_part = uri[len(prefix) :]
++                break
++        else:
++            raise AssetFormatError("Unsupported glTF data URI media type")
++        max_b64_len = ((MAX_BUFFER_BYTES + 2) // 3) * 4 + 16
++        if len(b64_part) > max_b64_len:
++            raise MeshBoundsError("glTF embedded buffer exceeds MAX_BUFFER_BYTES")
++        try:
++            raw = base64.b64decode(b64_part, validate=True)
++        except binascii.Error as exc:
++            raise AssetFormatError("Malformed base64 payload in glTF buffer") from exc
++    else:
++        if base_dir is None:
++            raise AssetFormatError("External glTF buffer requires base directory")
++        if not uri.lower().endswith(".bin"):
++            raise AssetFormatError("External glTF buffer URI must reference a .bin file")
++        resolved = resolve_asset_path(base_dir, uri)
++        if resolved.stat().st_size > MAX_BUFFER_BYTES:
++            raise MeshBoundsError("glTF binary buffer exceeds MAX_BUFFER_BYTES")
++        raw = resolved.read_bytes()
++    if len(raw) > MAX_BUFFER_BYTES:
++        raise MeshBoundsError("glTF buffer exceeds MAX_BUFFER_BYTES")
++    declared = buf_def.get("byteLength")
++    if declared is not None:
++        if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0 or declared > len(raw):
++            raise MeshBoundsError("glTF buffer byteLength out of bounds")
++        raw = raw[:declared]
++    return raw
++
++
++def _validate_int_field(mapping: dict[str, Any], key: str, default: int | None = None) -> int:
++    val = mapping.get(key, default)
++    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
++        raise MeshBoundsError(f"glTF field {key!r} must be a non-negative integer")
++    return val
+ 
+ 
+-def _read_accessor_raw(
++def _check_accessor_bounds(
++    buf_len: int,
++    bv_offset: int,
++    bv_length: int,
++    acc_offset: int,
++    count: int,
++    elem_size: int,
++    stride: int,
++) -> int:
++    if bv_offset + bv_length > buf_len:
++        raise MeshBoundsError("glTF bufferView exceeds buffer byteLength")
++    if acc_offset > bv_length:
++        raise MeshBoundsError("glTF accessor byteOffset exceeds bufferView byteLength")
++    required = 0 if count == 0 else (count - 1) * stride + elem_size
++    if acc_offset + required > bv_length:
++        raise MeshBoundsError("glTF accessor exceeds bufferView bounds")
++    return required
++
++
++def _read_accessor(doc: dict[str, Any], buffers: list[bytes], accessor_idx: int) -> np.ndarray:
++    accessors = doc.get("accessors") or []
++    buffer_views = doc.get("bufferViews") or []
++    if not isinstance(accessor_idx, int) or isinstance(accessor_idx, bool) or not (0 <= accessor_idx < len(accessors)):
++        raise MeshBoundsError("glTF accessor index out of bounds")
++    acc = accessors[accessor_idx]
++    bv_idx = _validate_int_field(acc, "bufferView")
++    if bv_idx >= len(buffer_views):
++        raise MeshBoundsError("glTF bufferView index out of bounds")
++    bv = buffer_views[bv_idx]
++    buf_idx = _validate_int_field(bv, "buffer")
++    if buf_idx >= len(buffers):
++        raise MeshBoundsError("glTF buffer index out of bounds")
++    raw = buffers[buf_idx]
++    comp_type = acc.get("componentType")
++    acc_type = acc.get("type")
++    if comp_type not in _COMPONENT_DTYPES or acc_type not in _TYPE_COMPONENTS:
++        raise MeshBoundsError("Unsupported glTF accessor componentType or type")
++    dtype, comp_size = _COMPONENT_DTYPES[comp_type]
++    ncomp = _TYPE_COMPONENTS[acc_type]
++    count = _validate_int_field(acc, "count")
++    max_elems = MAX_FACES * 3 if acc_type == "SCALAR" else MAX_VERTICES
++    if count > max_elems:
++        raise MeshBoundsError("glTF accessor count exceeds limit")
++    elem_size = ncomp * comp_size
++    bv_offset = _validate_int_field(bv, "byteOffset", 0)
++    bv_length = _validate_int_field(bv, "byteLength")
++    acc_offset = _validate_int_field(acc, "byteOffset", 0)
++    stride = _validate_int_field(bv, "byteStride", elem_size)
++    if stride < elem_size or stride % comp_size != 0:
++        raise MeshBoundsError("Invalid glTF bufferView byteStride")
++    required = _check_accessor_bounds(len(raw), bv_offset, bv_length, acc_offset, count, elem_size, stride)
++    if count == 0:
++        return np.zeros((0,) if ncomp == 1 else (0, ncomp), dtype=dtype)
++    start = bv_offset + acc_offset
++    slice_bytes = raw[start : start + required]
++    if stride == elem_size:
++        arr = np.frombuffer(slice_bytes, dtype=dtype, count=count * ncomp).copy()
++    else:
++        rows = [slice_bytes[i * stride : i * stride + elem_size] for i in range(count)]
++        arr = np.frombuffer(b"".join(rows), dtype=dtype, count=count * ncomp).copy()
++    return arr if ncomp == 1 else arr.reshape((count, ncomp))
++
++
++def _extract_gltf_indices(
+     doc: dict[str, Any],
+     buffers: list[bytes],
+-    accessor_idx: int,
++    prim: dict[str, Any],
++    vertex_count: int,
+ ) -> np.ndarray:
+-    acc = doc["accessors"][accessor_idx]
+-    bv = doc["bufferViews"][acc["bufferView"]]
+-    raw = buffers[bv["buffer"]]
+-    dtype, comp_size = _COMPONENT_DTYPES[acc["componentType"]]
+-    ncomp = _TYPE_COMPONENTS[acc["type"]]
+-    count = int(acc["count"])
+-    offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+-    # VULNERABLE: skips bufferView/accessor byte-bounds validation.
+-    byte_len = count * ncomp * comp_size
+-    chunk = raw[offset : offset + byte_len]
+-    usable = (len(chunk) // (ncomp * comp_size)) * (ncomp * comp_size)
+-    arr = np.frombuffer(chunk[:usable], dtype=dtype).copy()
+-    if ncomp == 1:
+-        return arr
+-    return arr.reshape((-1, ncomp))
++    if "indices" in prim:
++        raw_idx = _read_accessor(doc, buffers, prim["indices"])
++        if raw_idx.ndim != 1 or raw_idx.dtype == np.dtype("<f4"):
++            raise MeshBoundsError("glTF indices accessor must be SCALAR integer")
++        flat_idx = raw_idx.astype(np.int64)
++        if len(flat_idx) % 3 != 0:
++            raise MeshBoundsError("glTF triangle index count must be divisible by 3")
++        if len(flat_idx) // 3 > MAX_FACES:
++            raise MeshBoundsError("glTF face count exceeds MAX_FACES")
++        if len(flat_idx) > 0 and (int(np.min(flat_idx)) < 0 or int(np.max(flat_idx)) >= vertex_count):
++            raise MeshBoundsError("glTF face index out of vertex bounds")
++        return flat_idx.reshape((-1, 3))
++    if vertex_count % 3 != 0:
++        raise MeshBoundsError("glTF non-indexed vertex count must be divisible by 3")
++    if vertex_count // 3 > MAX_FACES:
++        raise MeshBoundsError("glTF face count exceeds MAX_FACES")
++    return np.arange(vertex_count, dtype=np.int64).reshape((-1, 3))
+ 
+ 
+ def parse_gltf_dict(doc: dict[str, Any], base_dir: str | Path | None = None) -> MeshData:
+-    """Parse a minimal glTF 2.0 JSON dictionary into a triangle mesh."""
++    """Parse a minimal glTF 2.0 JSON dictionary with strict buffer/accessor bounds."""
+     if not isinstance(doc, dict):
+         raise AssetFormatError("glTF document must be a JSON object")
++    asset = doc.get("asset")
++    if isinstance(asset, dict) and asset.get("version") not in (None, "2.0"):
++        raise AssetFormatError("Unsupported glTF version")
+     root = Path(base_dir) if base_dir is not None else None
+-    buffers = [_decode_gltf_buffer(b, root) for b in doc.get("buffers", [])]
++    raw_buffers = doc.get("buffers")
++    if not isinstance(raw_buffers, list) or not raw_buffers:
++        raise AssetFormatError("glTF document missing buffers")
++    buffers = [_decode_gltf_buffer(b, root) for b in raw_buffers]
+     meshes = doc.get("meshes") or []
+     if not meshes or not meshes[0].get("primitives"):
+         raise AssetFormatError("glTF document missing mesh primitive")
+     prim = meshes[0]["primitives"][0]
+     attrs = prim.get("attributes") or {}
+-    positions = _read_accessor_raw(doc, buffers, attrs["POSITION"]).astype(np.float32)
++    if "POSITION" not in attrs:
++        raise AssetFormatError("glTF primitive missing POSITION attribute")
++    positions = _read_accessor(doc, buffers, attrs["POSITION"]).astype(np.float32)
++    if positions.ndim != 2 or positions.shape[1] != 3:
++        raise MeshBoundsError("glTF POSITION accessor must be VEC3")
++    if len(positions) > MAX_VERTICES or not np.all(np.isfinite(positions)):
++        raise MeshBoundsError("glTF positions exceed limits or contain NaN/Inf")
++    indices = _extract_gltf_indices(doc, buffers, prim, len(positions))
+     if "NORMAL" in attrs:
+-        normals = _read_accessor_raw(doc, buffers, attrs["NORMAL"]).astype(np.float32)
++        normals = _read_accessor(doc, buffers, attrs["NORMAL"]).astype(np.float32)
++        if normals.shape != positions.shape or not np.all(np.isfinite(normals)):
++            raise MeshBoundsError("glTF NORMAL attribute invalid or non-finite")
+     else:
+-        normals = np.zeros_like(positions, dtype=np.float32)
++        normals = _compute_vertex_normals(positions, indices)
+     if "TEXCOORD_0" in attrs:
+-        uvs = _read_accessor_raw(doc, buffers, attrs["TEXCOORD_0"]).astype(np.float32)
++        uvs = _read_accessor(doc, buffers, attrs["TEXCOORD_0"]).astype(np.float32)
++        if uvs.shape != (len(positions), 2) or not np.all(np.isfinite(uvs)):
++            raise MeshBoundsError("glTF TEXCOORD_0 attribute invalid or non-finite")
+     else:
+         uvs = np.zeros((len(positions), 2), dtype=np.float32)
+-    if "indices" in prim:
+-        flat_idx = _read_accessor_raw(doc, buffers, prim["indices"]).astype(np.int64).reshape(-1)
+-        usable = (len(flat_idx) // 3) * 3
+-        indices = flat_idx[:usable].reshape((-1, 3))
+-    else:
+-        usable = (len(positions) // 3) * 3
+-        indices = np.arange(usable, dtype=np.int64).reshape((-1, 3))
+-    if "NORMAL" not in attrs and len(positions) > 0 and len(indices) > 0:
+-        valid = indices[(indices < len(positions)).all(axis=1)]
+-        normals = _compute_vertex_normals(positions, valid)
+     mat_idx = prim.get("material")
+     mat_name: str | None = None
+-    if isinstance(mat_idx, int) and 0 <= mat_idx < len(doc.get("materials", [])):
++    if isinstance(mat_idx, int) and not isinstance(mat_idx, bool) and 0 <= mat_idx < len(doc.get("materials", [])):
+         mat_name = str(doc["materials"][mat_idx].get("name", f"mat_{mat_idx}"))
+     return MeshData(positions=positions, normals=normals, uvs=uvs, indices=indices, material_name=mat_name)
+ 
+@@ -213,7 +373,12 @@ def parse_gltf_dict(doc: dict[str, Any], base_dir: str | Path | None = None) ->
+ def parse_gltf_file(path: str | Path) -> MeshData:
+     """Load and parse a minimal glTF 2.0 JSON file from disk."""
+     file_path = Path(path)
+-    doc = json.loads(file_path.read_text(encoding="utf-8"))
++    if file_path.stat().st_size > MAX_BUFFER_BYTES:
++        raise MeshBoundsError("glTF JSON file exceeds MAX_BUFFER_BYTES")
++    try:
++        doc = json.loads(file_path.read_text(encoding="utf-8"))
++    except json.JSONDecodeError as exc:
++        raise AssetFormatError("Malformed glTF JSON") from exc
+     return parse_gltf_dict(doc, base_dir=file_path.parent)
+ 
+ 
+diff --git a/gfx_engine/assets/texture_loader.py b/gfx_engine/assets/texture_loader.py
+index 29f2b53..4949396 100644
+--- a/gfx_engine/assets/texture_loader.py
++++ b/gfx_engine/assets/texture_loader.py
+@@ -1,4 +1,4 @@
+-"""Loader for custom lossless .gfxtex textures (vulnerable baseline)."""
++"""Hardened loader for custom lossless .gfxtex textures."""
+ 
+ from __future__ import annotations
+ 
+@@ -26,6 +26,10 @@ def encode_gfxtex(pixels: np.ndarray, compress: bool = False) -> bytes:
+     if arr.ndim != 3 or arr.shape[2] not in SUPPORTED_CHANNELS:
+         raise AssetFormatError("Texture array must have shape (H, W, 3|4)")
+     height, width, channels = arr.shape
++    if not (1 <= width <= MAX_TEX_DIM and 1 <= height <= MAX_TEX_DIM):
++        raise TextureLimitError("Texture dimensions exceed MAX_TEX_DIM")
++    if width * height * channels > MAX_TEX_BYTES:
++        raise TextureLimitError("Texture byte size exceeds MAX_TEX_BYTES")
+     raw = np.ascontiguousarray(arr).tobytes()
+     if compress:
+         payload = zlib.compress(raw, level=6)
+@@ -37,32 +41,56 @@ def encode_gfxtex(pixels: np.ndarray, compress: bool = False) -> bytes:
+     return header + payload
+ 
+ 
++def _decompress_bounded(payload: bytes, expected_bytes: int) -> bytes:
++    decompressor = zlib.decompressobj()
++    try:
++        decoded = decompressor.decompress(payload, expected_bytes + 1)
++    except zlib.error as exc:
++        raise TextureLimitError("Corrupt zlib stream in .gfxtex payload") from exc
++    if decompressor.unconsumed_tail or len(decoded) > expected_bytes:
++        raise TextureLimitError("Decompressed texture payload exceeds header size")
++    if not decompressor.eof:
++        raise TextureLimitError("Truncated zlib stream in .gfxtex payload")
++    if decompressor.unused_data:
++        raise TextureLimitError("Unexpected trailing data after zlib stream")
++    try:
++        tail = decompressor.flush()
++    except zlib.error as exc:
++        raise TextureLimitError("Failed flushing zlib stream in .gfxtex payload") from exc
++    if len(decoded) + len(tail) != expected_bytes:
++        raise TextureLimitError("Decompressed texture length does not match header")
++    return decoded + tail
++
++
+ def load_gfxtex_bytes(data: bytes) -> np.ndarray:
+-    """Decode .gfxtex bytes into an (H, W, C) uint8 NumPy array."""
++    """Decode .gfxtex bytes with arbitrary-precision limits and bounded zlib inflation."""
+     if len(data) < HEADER_SIZE:
+         raise TextureLimitError("Truncated .gfxtex header")
+     magic, width, height, channels, compression = struct.unpack(HEADER_FMT, data[:HEADER_SIZE])
+     if magic != GFXTEX_MAGIC:
+         raise TextureLimitError("Invalid .gfxtex magic bytes")
++    if not (1 <= width <= MAX_TEX_DIM and 1 <= height <= MAX_TEX_DIM):
++        raise TextureLimitError("Texture dimensions out of allowed range")
+     if channels not in SUPPORTED_CHANNELS:
+         raise TextureLimitError("Unsupported .gfxtex channel count")
+-    # VULNERABLE: 32-bit wraparound lets 65536x65536x4 bypass MAX_TEX_BYTES.
+-    expected_bytes = (width * height * channels) & 0xFFFFFFFF
++    expected_bytes = int(width) * int(height) * int(channels)
+     if expected_bytes > MAX_TEX_BYTES:
+-        raise TextureLimitError("Texture byte size exceeds limit")
++        raise TextureLimitError("Texture byte size exceeds MAX_TEX_BYTES")
+     payload = data[HEADER_SIZE:]
+     if compression == COMPRESSION_RAW:
++        if len(payload) != expected_bytes:
++            raise TextureLimitError("Raw texture payload length does not match header")
+         raw = payload
+     elif compression == COMPRESSION_ZLIB:
+-        # VULNERABLE: unbounded zlib decompression allows texture bombs.
+-        raw = zlib.decompress(payload)
++        raw = _decompress_bounded(payload, expected_bytes)
+     else:
+         raise TextureLimitError("Unsupported .gfxtex compression mode")
+-    if len(raw) != expected_bytes:
+-        raise TextureLimitError("Decoded texture length does not match header")
+     return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, channels)).copy()
+ 
+ 
+ def load_gfxtex_file(path: str | Path) -> np.ndarray:
+-    """Load and decode a .gfxtex texture file from disk."""
+-    return load_gfxtex_bytes(Path(path).read_bytes())
++    """Load and decode a .gfxtex texture file with a file size guard."""
++    file_path = Path(path)
++    if file_path.stat().st_size > MAX_TEX_BYTES + HEADER_SIZE:
++        raise TextureLimitError("Texture file size exceeds MAX_TEX_BYTES")
++    return load_gfxtex_bytes(file_path.read_bytes())
+diff --git a/gfx_engine/render/soft_rasterizer.py b/gfx_engine/render/soft_rasterizer.py
+index d16f878..c7cf757 100644
+--- a/gfx_engine/render/soft_rasterizer.py
++++ b/gfx_engine/render/soft_rasterizer.py
+@@ -76,6 +76,22 @@ def _sample_base_color(
+     return tex[ty, tx, :3].astype(np.float64) / 255.0
+ 
+ 
++def _interpolate_shade(
++    tri_normals: np.ndarray,
++    w0: np.ndarray,
++    w1: np.ndarray,
++    w2: np.ndarray,
++    light_dir: np.ndarray,
++    ambient: float,
++    diffuse_strength: float,
++) -> np.ndarray:
++    interp_n = w0[:, None] * tri_normals[0] + w1[:, None] * tri_normals[1] + w2[:, None] * tri_normals[2]
++    n_len = np.linalg.norm(interp_n, axis=1, keepdims=True)
++    n_unit = interp_n / np.where(n_len > 1e-8, n_len, 1.0)
++    lambert = np.maximum(n_unit @ light_dir, 0.0)
++    return np.clip(ambient + diffuse_strength * lambert, 0.0, 1.0)
++
++
+ def _rasterize_triangle(
+     framebuffer: np.ndarray,
+     zbuffer: np.ndarray,
+@@ -137,12 +153,7 @@ def _rasterize_triangle(
+     w1 = (b1_i[depth_mask] / pts_z[1]) * z_interp[depth_mask]
+     w2 = (b2_i[depth_mask] / pts_z[2]) * z_interp[depth_mask]
+ 
+-    interp_n = w0[:, None] * tri_normals[0] + w1[:, None] * tri_normals[1] + w2[:, None] * tri_normals[2]
+-    n_len = np.linalg.norm(interp_n, axis=1, keepdims=True)
+-    n_unit = interp_n / np.where(n_len > 1e-8, n_len, 1.0)
+-    lambert = np.maximum(n_unit @ light_dir, 0.0)
+-    shade = np.clip(ambient + diffuse_strength * lambert, 0.0, 1.0)
+-
++    shade = _interpolate_shade(tri_normals, w0, w1, w2, light_dir, ambient, diffuse_strength)
+     u_interp = w0 * tri_uvs[0, 0] + w1 * tri_uvs[1, 0] + w2 * tri_uvs[2, 0]
+     v_interp = w0 * tri_uvs[0, 1] + w1 * tri_uvs[1, 1] + w2 * tri_uvs[2, 1]
+     base_rgb = _sample_base_color(material, u_interp, v_interp)
+@@ -207,6 +218,8 @@ def render_mesh(
+ 
+ def render_scene(scene_spec: dict[str, Any], asset_root: str | Path) -> np.ndarray:
+     """Load scene assets, preprocess shader macros, and rasterize to uint8 RGB."""
++    width = int(scene_spec.get("width", 128))
++    height = int(scene_spec.get("height", 128))
+     mesh_rel = str(scene_spec["mesh"])
+     mat_rel = str(scene_spec["material"])
+     mesh_path = resolve_asset_path(asset_root, mesh_rel)
+@@ -219,7 +232,10 @@ def render_scene(scene_spec: dict[str, Any], asset_root: str | Path) -> np.ndarr
+     shader_source = str(scene_spec.get("shader_source", ""))
+     if "shader" in scene_spec and scene_spec["shader"] is not None:
+         shader_path = resolve_asset_path(asset_root, str(scene_spec["shader"]))
+-        shader_source = shader_path.read_text(encoding="utf-8")
++        try:
++            shader_source = shader_path.read_text(encoding="utf-8")
++        except OSError as exc:
++            raise AssetFormatError("Failed to read shader macro file") from exc
+     defines = scene_spec.get("defines")
+     preprocessed = preprocess_shader(shader_source, defines=defines)
+     shader_params = parse_shader_params(preprocessed)
+@@ -231,8 +247,8 @@ def render_scene(scene_spec: dict[str, Any], asset_root: str | Path) -> np.ndarr
+         mesh=mesh,
+         material=material,
+         shader_params=shader_params,
+-        width=int(scene_spec.get("width", 128)),
+-        height=int(scene_spec.get("height", 128)),
++        width=width,
++        height=height,
+         camera_pos=(cam_pos[0], cam_pos[1], cam_pos[2]),
+         camera_target=(cam_tgt[0], cam_tgt[1], cam_tgt[2]),
+         fov_deg=float(scene_spec.get("fov_deg", 45.0)),
+diff --git a/gfx_engine/shader/macro_preproc.py b/gfx_engine/shader/macro_preproc.py
+index 44d499d..dcd0ea3 100644
+--- a/gfx_engine/shader/macro_preproc.py
++++ b/gfx_engine/shader/macro_preproc.py
+@@ -1,8 +1,11 @@
+-"""Lightweight shader macro preprocessor (vulnerable baseline)."""
++"""Hardened shader macro preprocessor with depth, cycle, count, and size caps."""
+ 
+ from __future__ import annotations
+ 
+ import re
++from dataclasses import dataclass
++
++from gfx_engine.errors import ShaderMacroError
+ 
+ MAX_MACRO_DEPTH = 16
+ MAX_EXPANDED_CHARS = 65_536
+@@ -13,100 +16,192 @@ _DEFINE_RE = re.compile(r"^#define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?(?:
+ _PARAM_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;?\s*$")
+ 
+ 
++@dataclass
++class _ExpandBudget:
++    """Tracks cumulative emitted characters during bounded macro expansion."""
++
++    total_chars: int = 0
++
++    def charge(self, delta: int) -> None:
++        self.total_chars += delta
++        if self.total_chars > MAX_EXPANDED_CHARS:
++            raise ShaderMacroError("Expanded shader output exceeds MAX_EXPANDED_CHARS")
++
++
+ def _strip_line_comment(line: str) -> str:
+     idx = line.find("//")
+     return line[:idx] if idx >= 0 else line
+ 
+ 
++def _expand_func_call(
++    name: str,
++    params: list[str],
++    body: str,
++    line: str,
++    macros: dict[str, tuple[list[str] | None, str]],
++    depth: int,
++    expanding: frozenset[str],
++    budget: _ExpandBudget,
++) -> tuple[str, bool]:
++    pattern = re.compile(rf"\b{re.escape(name)}\s*\(([^)]*)\)")
++    match = pattern.search(line)
++    if not match:
++        return line, False
++    if name in expanding:
++        raise ShaderMacroError(f"Recursive macro cycle detected for {name!r}")
++    if depth >= MAX_MACRO_DEPTH:
++        raise ShaderMacroError("Macro expansion depth exceeds MAX_MACRO_DEPTH")
++    raw_args = [a.strip() for a in match.group(1).split(",")] if match.group(1).strip() else []
++    if len(raw_args) != len(params):
++        raise ShaderMacroError(f"Macro {name!r} argument count mismatch")
++    substituted = body
++    for p_name, p_val in zip(params, raw_args):
++        substituted = re.sub(rf"\b{re.escape(p_name)}\b", p_val, substituted)
++    expanded = _expand_text(substituted, macros, depth + 1, expanding | {name}, budget)
++    updated = line[: match.start()] + expanded + line[match.end() :]
++    if len(updated) > MAX_EXPANDED_CHARS:
++        raise ShaderMacroError("Expanded shader line exceeds MAX_EXPANDED_CHARS")
++    return updated, True
++
++
+ def _expand_text(
+     text: str,
+     macros: dict[str, tuple[list[str] | None, str]],
++    depth: int,
++    expanding: frozenset[str],
++    budget: _ExpandBudget,
+ ) -> str:
+-    # VULNERABLE: no depth limit, no cycle detection, no output size limit.
+-    def repl(match: re.Match[str]) -> str:
++    parts: list[str] = []
++    pos = 0
++    for match in _IDENT_RE.finditer(text):
++        lit = text[pos : match.start()]
++        if lit:
++            budget.charge(len(lit))
++            parts.append(lit)
+         name = match.group(1)
++        pos = match.end()
+         if name not in macros:
+-            return name
++            budget.charge(len(name))
++            parts.append(name)
++            continue
+         params, body = macros[name]
+         if params is not None:
+-            return name
+-        return _expand_text(body, macros)
+-
+-    return _IDENT_RE.sub(repl, text)
+-
+-
+-def _substitute_func_macros(
++            budget.charge(len(name))
++            parts.append(name)
++            continue
++        if name in expanding:
++            raise ShaderMacroError(f"Recursive macro cycle detected for {name!r}")
++        if depth >= MAX_MACRO_DEPTH:
++            raise ShaderMacroError("Macro expansion depth exceeds MAX_MACRO_DEPTH")
++        parts.append(_expand_text(body, macros, depth + 1, expanding | {name}, budget))
++    tail = text[pos:]
++    if tail:
++        budget.charge(len(tail))
++        parts.append(tail)
++    return "".join(parts)
++
++
++def _expand_line(
+     line: str,
+     macros: dict[str, tuple[list[str] | None, str]],
++    budget: _ExpandBudget,
+ ) -> str:
+-    for name, (params, body) in macros.items():
+-        if params is None:
+-            continue
+-        pattern = re.compile(rf"\b{re.escape(name)}\s*\(([^)]*)\)")
+-        match = pattern.search(line)
+-        while match:
+-            raw_args = [a.strip() for a in match.group(1).split(",")] if match.group(1).strip() else []
+-            expanded = body
+-            for p_name, p_val in zip(params, raw_args):
+-                expanded = re.sub(rf"\b{re.escape(p_name)}\b", p_val, expanded)
+-            line = line[: match.start()] + expanded + line[match.end() :]
+-            match = pattern.search(line)
+-    return line
++    current = line
++    rounds = 0
++    changed = True
++    while changed:
++        changed = False
++        for name, (params, body) in macros.items():
++            if params is None:
++                continue
++            current, hit = _expand_func_call(name, params, body, current, macros, rounds, frozenset(), budget)
++            if hit:
++                changed = True
++                rounds += 1
++                if rounds > MAX_MACRO_DEPTH:
++                    raise ShaderMacroError("Macro expansion depth exceeds MAX_MACRO_DEPTH")
++                break
++    return _expand_text(current, macros, 0, frozenset(), budget)
++
++
++def _handle_directive(
++    line: str,
++    macros: dict[str, tuple[list[str] | None, str]],
++    stack: list[tuple[bool, bool]],
++) -> bool:
++    if line.startswith("#ifdef "):
++        sym = line[len("#ifdef ") :].strip()
++        cond = sym in macros
++        stack.append((cond, cond))
++        return True
++    if line.startswith("#ifndef "):
++        sym = line[len("#ifndef ") :].strip()
++        cond = sym not in macros
++        stack.append((cond, cond))
++        return True
++    if line == "#else":
++        if not stack:
++            raise ShaderMacroError("Unmatched #else directive")
++        _, taken = stack.pop()
++        stack.append((not taken, True))
++        return True
++    if line == "#endif":
++        if not stack:
++            raise ShaderMacroError("Unmatched #endif directive")
++        stack.pop()
++        return True
++    return False
++
++
++def _register_define(line: str, macros: dict[str, tuple[list[str] | None, str]]) -> None:
++    match = _DEFINE_RE.match(line)
++    if not match:
++        raise ShaderMacroError("Malformed #define directive")
++    name = match.group(1)
++    if name not in macros and len(macros) >= MAX_MACROS:
++        raise ShaderMacroError("Macro table exceeds MAX_MACROS")
++    raw_params = match.group(2)
++    body = (match.group(3) or "").strip()
++    params = [p.strip() for p in raw_params.split(",") if p.strip()] if raw_params is not None else None
++    macros[name] = (params, body)
+ 
+ 
+ def preprocess_shader(source: str, defines: dict[str, str] | None = None) -> str:
+-    """Expand shader #define/#ifdef/#ifndef/#else/#endif directives."""
++    """Expand shader macros with strict count, depth, cycle, and output limits."""
+     macros: dict[str, tuple[list[str] | None, str]] = {}
+     if defines:
++        if len(defines) > MAX_MACROS:
++            raise ShaderMacroError("Initial defines exceed MAX_MACROS")
+         for key, val in defines.items():
+             macros[str(key)] = (None, str(val))
+ 
+     stack: list[tuple[bool, bool]] = []
+     output_lines: list[str] = []
+-
+-    def is_active() -> bool:
+-        return all(flag for flag, _ in stack)
++    total_output_chars = 0
+ 
+     for raw_line in source.splitlines():
+         line = _strip_line_comment(raw_line).strip()
+         if not line:
+             continue
+-        if line.startswith("#ifdef "):
+-            sym = line[len("#ifdef ") :].strip()
+-            cond = sym in macros
+-            stack.append((cond, cond))
+-            continue
+-        if line.startswith("#ifndef "):
+-            sym = line[len("#ifndef ") :].strip()
+-            cond = sym not in macros
+-            stack.append((cond, cond))
+-            continue
+-        if line == "#else":
+-            if stack:
+-                _, taken = stack.pop()
+-                stack.append((not taken, True))
++        if _handle_directive(line, macros, stack):
+             continue
+-        if line == "#endif":
+-            if stack:
+-                stack.pop()
+-            continue
+-        if not is_active():
++        if not all(flag for flag, _ in stack):
+             continue
+         if line.startswith("#undef "):
+-            sym = line[len("#undef ") :].strip()
+-            macros.pop(sym, None)
++            macros.pop(line[len("#undef ") :].strip(), None)
+             continue
+-        define_match = _DEFINE_RE.match(line)
+-        if define_match:
+-            name = define_match.group(1)
+-            raw_params = define_match.group(2)
+-            body = (define_match.group(3) or "").strip()
+-            params = [p.strip() for p in raw_params.split(",") if p.strip()] if raw_params is not None else None
+-            macros[name] = (params, body)
++        if line.startswith("#define"):
++            _register_define(line, macros)
+             continue
+-        with_funcs = _substitute_func_macros(line, macros)
+-        output_lines.append(_expand_text(with_funcs, macros))
+-
++        line_budget = _ExpandBudget(total_chars=total_output_chars)
++        expanded = _expand_line(line, macros, line_budget)
++        total_output_chars += len(expanded) + (1 if output_lines else 0)
++        if total_output_chars > MAX_EXPANDED_CHARS:
++            raise ShaderMacroError("Expanded shader output exceeds MAX_EXPANDED_CHARS")
++        output_lines.append(expanded)
++
++    if stack:
++        raise ShaderMacroError("Unclosed conditional macro directive")
+     return "\n".join(output_lines)
+ 
+ 

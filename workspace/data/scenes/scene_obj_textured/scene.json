@@ -1,0 +1,25 @@
+{
+  "name": "scene_obj_textured",
+  "width": 96,
+  "height": 96,
+  "mesh": "cube.obj",
+  "material": "cube.mtl",
+  "material_name": "cube_mat",
+  "shader": "shader.txt",
+  "camera_pos": [
+    0.0,
+    0.2,
+    3.2
+  ],
+  "camera_target": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "fov_deg": 45.0,
+  "background": [
+    14,
+    18,
+    28
+  ]
+}

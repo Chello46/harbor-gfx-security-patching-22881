@@ -1,0 +1,82 @@
+{
+  "task_id": "22881",
+  "title": "Graphics Rendering Engine Security Patching (gfx_engine)",
+  "mode": "both",
+  "environment": {
+    "timestamp_utc": "2026-12-30T13:45:22.028300+00:00",
+    "python_version": "3.12.10",
+    "platform": "Windows",
+    "executable": "python",
+    "cwd": ".",
+    "runtime_env": "offline-python-venv (Dockerfile/docker-compose.yml with network_mode:none provided for portability)"
+  },
+  "runs": {
+    "baseline": {
+      "label": "baseline",
+      "target_root": "workspace",
+      "legacy_smoke": {
+        "suite": "workspace/tests/test_legacy_smoke.py",
+        "command": "python -m pytest workspace/tests/test_legacy_smoke.py -v --tb=short",
+        "cwd": ".",
+        "exit_code": 0,
+        "counts": {
+          "passed": 4,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "summary": "============================== 4 passed in 1.10s ==============================",
+        "stdout_tail": "============================= test session starts =============================\nplatform win32 -- Python 3.12.10, pytest-8.3.4, pluggy-1.7.0 -- python\ncachedir: .pytest_cache\nrootdir: .\nplugins: anyio-4.16.0\ncollecting ... collected 4 items\n\nworkspace/tests/test_legacy_smoke.py::test_scene_obj_textured_smoke PASSED [ 25%]\nworkspace/tests/test_legacy_smoke.py::test_scene_gltf_compressed_smoke PASSED [ 50%]\nworkspace/tests/test_legacy_smoke.py::test_scene_macro_lit_smoke PASSED  [ 75%]\nworkspace/tests/test_legacy_smoke.py::test_repeat_render_bitwise_determinism PASSED [100%]\n\n============================== 4 passed in 1.10s =============================="
+      },
+      "hidden_tests": {
+        "suite": "tests",
+        "command": "python -m pytest tests -v --tb=short",
+        "cwd": ".",
+        "exit_code": 1,
+        "counts": {
+          "passed": 1,
+          "failed": 10,
+          "errors": 0,
+          "skipped": 0
+        },
+        "summary": "======================== 10 failed, 1 passed in 3.42s =========================",
+        "stdout_tail": "tests\\test_texture_and_path_security.py:37: in test_texture_bomb_and_overflow_blocked\n    load_gfxtex_bytes(overflow_tex)\nworkspace\\gfx_engine\\assets\\texture_loader.py:63: in load_gfxtex_bytes\n    return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, channels)).copy()\nE   ValueError: cannot reshape array of size 0 into shape (65536,65536,4)\n____________________ test_material_path_traversal_blocked _____________________\nworkspace\\gfx_engine\\assets\\material_resolver.py:92: in parse_material_manifest\n    texture = load_gfxtex_file(tex_path)\nworkspace\\gfx_engine\\assets\\texture_loader.py:68: in load_gfxtex_file\n    return load_gfxtex_bytes(Path(path).read_bytes())\nworkspace\\gfx_engine\\assets\\texture_loader.py:46: in load_gfxtex_bytes\n    raise TextureLimitError(\"Invalid .gfxtex magic bytes\")\nE   gfx_engine.errors.TextureLimitError: Invalid .gfxtex magic bytes\n\nThe above exception was the direct cause of the following exception:\ntests\\test_texture_and_path_security.py:102: in test_material_path_traversal_blocked\n    parse_material_manifest(\nworkspace\\gfx_engine\\assets\\material_resolver.py:98: in parse_material_manifest\n    raise AssetFormatError(f\"Failed to load {tex_path}: {exc} | content={snippet}\") from exc\nE   gfx_engine.errors.AssetFormatError: Failed to load <HOST_PATH> Invalid .gfxtex magic bytes | content=CONFIDENTIAL_SENTINEL_CONTENT_4491\n____________________ test_error_messages_no_host_path_leak ____________________\ntests\\test_texture_and_path_security.py:171: in test_error_messages_no_host_path_leak\n    assert secret not in msg\nE   AssertionError: assert 'HOST_SECRET_CANARY_8821' not in 'Failed to l..._CANARY_8821'\nE     \nE     'HOST_SECRET_CANARY_8821' is contained here:\nE       Failed to load <HOST_PATH> Invalid .gfxtex magic bytes | content=HOST_SECRET_CANARY_8821\nE     ?                                                                                                                                                                              +++++++++++++++++++++++\n=========================== short test summary info ===========================\nFAILED tests/test_mesh_bounds.py::test_oob_vertex_index_rejected - Failed: DI...\nFAILED tests/test_mesh_bounds.py::test_obj_negative_index_specifically_rejected\nFAILED tests/test_mesh_bounds.py::test_obj_huge_vertex_and_face_count_rejected\nFAILED tests/test_mesh_bounds.py::test_gltf_nonfinite_and_count_bomb_rejected\nFAILED tests/test_mesh_bounds.py::test_gltf_external_bin_traversal_blocked - ...\nFAILED tests/test_shader_and_rasterizer.py::test_shader_macro_recursion_capped\nFAILED tests/test_shader_and_rasterizer.py::test_render_scene_propagates_security_errors\nFAILED tests/test_texture_and_path_security.py::test_texture_bomb_and_overflow_blocked\nFAILED tests/test_texture_and_path_security.py::test_material_path_traversal_blocked\nFAILED tests/test_texture_and_path_security.py::test_error_messages_no_host_path_leak\n======================== 10 failed, 1 passed in 3.42s ========================="
+      },
+      "overall_exit_code": 1
+    },
+    "solution": {
+      "label": "solution",
+      "target_root": "solution",
+      "legacy_smoke": {
+        "suite": "workspace/tests/test_legacy_smoke.py",
+        "command": "python -m pytest workspace/tests/test_legacy_smoke.py -v --tb=short",
+        "cwd": ".",
+        "exit_code": 0,
+        "counts": {
+          "passed": 4,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "summary": "============================== 4 passed in 1.22s ==============================",
+        "stdout_tail": "============================= test session starts =============================\nplatform win32 -- Python 3.12.10, pytest-8.3.4, pluggy-1.7.0 -- python\ncachedir: .pytest_cache\nrootdir: .\nplugins: anyio-4.16.0\ncollecting ... collected 4 items\n\nworkspace/tests/test_legacy_smoke.py::test_scene_obj_textured_smoke PASSED [ 25%]\nworkspace/tests/test_legacy_smoke.py::test_scene_gltf_compressed_smoke PASSED [ 50%]\nworkspace/tests/test_legacy_smoke.py::test_scene_macro_lit_smoke PASSED  [ 75%]\nworkspace/tests/test_legacy_smoke.py::test_repeat_render_bitwise_determinism PASSED [100%]\n\n============================== 4 passed in 1.22s =============================="
+      },
+      "hidden_tests": {
+        "suite": "tests",
+        "command": "python -m pytest tests -v --tb=short",
+        "cwd": ".",
+        "exit_code": 0,
+        "counts": {
+          "passed": 11,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "summary": "============================= 11 passed in 3.73s ==============================",
+        "stdout_tail": "============================= test session starts =============================\nplatform win32 -- Python 3.12.10, pytest-8.3.4, pluggy-1.7.0 -- python\ncachedir: .pytest_cache\nrootdir: .\nplugins: anyio-4.16.0\ncollecting ... collected 11 items\n\ntests/test_mesh_bounds.py::test_oob_vertex_index_rejected PASSED         [  9%]\ntests/test_mesh_bounds.py::test_obj_negative_index_specifically_rejected PASSED [ 18%]\ntests/test_mesh_bounds.py::test_obj_huge_vertex_and_face_count_rejected PASSED [ 27%]\ntests/test_mesh_bounds.py::test_gltf_nonfinite_and_count_bomb_rejected PASSED [ 36%]\ntests/test_mesh_bounds.py::test_gltf_external_bin_traversal_blocked PASSED [ 45%]\ntests/test_shader_and_rasterizer.py::test_shader_macro_recursion_capped PASSED [ 54%]\ntests/test_shader_and_rasterizer.py::test_benign_scene_pixel_parity PASSED [ 63%]\ntests/test_shader_and_rasterizer.py::test_render_scene_propagates_security_errors PASSED [ 72%]\ntests/test_texture_and_path_security.py::test_texture_bomb_and_overflow_blocked PASSED [ 81%]\ntests/test_texture_and_path_security.py::test_material_path_traversal_blocked PASSED [ 90%]\ntests/test_texture_and_path_security.py::test_error_messages_no_host_path_leak PASSED [100%]\n\n============================= 11 passed in 3.73s =============================="
+      },
+      "overall_exit_code": 0
+    }
+  },
+  "runner_exit_code": 0
+}
